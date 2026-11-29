@@ -20,6 +20,56 @@ from dotenv import load_dotenv
 
 load_dotenv(dotenv_path=".env", override=False)
 
+# One stored score per (doc_id, question, method). Channel names match the
+# result objects written by the RAG and VLM runners.
+_METHOD_CHANNELS = {
+    "vlm": (("vlm", "vlm_result"),),
+    "rag": (
+        ("hybrid", "hybrid_result"),
+        ("mix", "mix_result"),
+        ("naive", "naive_result"),
+    ),
+}
+
+
+def _keep_latest_answer_per_method(rows, has_any_error):
+    """Keep the latest successful channel when files share a question.
+
+    A later results file replaces that slot and keeps its own source path.
+    Channels that only an earlier file contains are kept. A row that reports
+    any error does not replace an earlier answer.
+    """
+    latest_index = {}
+    for index, row in enumerate(rows):
+        if has_any_error(row):
+            continue
+        for method, channel in _METHOD_CHANNELS.get(row.get("_file_type"), ()):
+            payload = row.get(channel)
+            if isinstance(payload, dict) and payload.get("success"):
+                latest_index[(row.get("doc_id"), row.get("question"), method)] = index
+
+    kept_rows = []
+    for index, row in enumerate(rows):
+        if has_any_error(row):
+            kept_rows.append(row)
+            continue
+        replaced = []
+        for method, channel in _METHOD_CHANNELS.get(row.get("_file_type"), ()):
+            payload = row.get(channel)
+            if not isinstance(payload, dict) or not payload.get("success"):
+                continue
+            key = (row.get("doc_id"), row.get("question"), method)
+            if latest_index.get(key) != index:
+                replaced.append(channel)
+        if not replaced:
+            kept_rows.append(row)
+            continue
+        trimmed = dict(row)
+        for channel in replaced:
+            trimmed.pop(channel, None)
+        kept_rows.append(trimmed)
+    return kept_rows
+
 
 class LLMAnswerEvaluator:
     def __init__(self, config):
@@ -502,7 +552,9 @@ Respond with a JSON object:
         start_time = time.time()
         all_results_by_type = {}
 
-        # Load results grouped by file type.
+        # Group rows by detected type, keeping every file. The type is only
+        # "vlm" or "rag", so assigning the bucket here used to replace the
+        # previous file and drop its questions before scoring.
         for results_file in results_files:
             self.logger.info(f"Loading results file: {results_file}")
 
@@ -522,10 +574,8 @@ Respond with a JSON object:
                 result["_file_type"] = file_type
                 result["_source_file"] = results_file
 
-            all_results_by_type[file_type] = {
-                "results": results,
-                "source_file": results_file,
-            }
+            bucket = all_results_by_type.setdefault(file_type, {"results": []})
+            bucket["results"].extend(results)
 
         # If a limit is provided, cap by question count rather than raw result count.
         if max_evaluations:
@@ -539,10 +589,12 @@ Respond with a JSON object:
                     f"Limited {file_type} results: {original_count} -> {limited_count}"
                 )
 
-        # Merge all results for evaluation.
+        # Merge all results for evaluation. A repeated question keeps the
+        # later file's answer for that method; earlier-only channels remain.
         all_results = []
         for file_type, data in all_results_by_type.items():
             all_results.extend(data["results"])
+        all_results = _keep_latest_answer_per_method(all_results, self.has_any_error)
 
         total_items = len(all_results)
         skipped_count = 0
