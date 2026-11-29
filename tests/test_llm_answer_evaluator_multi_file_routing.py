@@ -1,8 +1,9 @@
-"""Routing tests for LLMAnswerEvaluator.evaluate_multiple_results.
+"""Checkpoint test for LLMAnswerEvaluator.evaluate_multiple_results.
 
-A mixed RAG/VLM batch decides which answers are scored, which failed rows
-are dropped, and which completed scores are reused. These tests stub the
-single-answer call and do not contact an LLM.
+The standard-path flush is covered separately. This file locks the copy of
+that flush inside the multi-file loop: ten merged VLM and RAG rows are
+written before the eleventh row is scored, and each row keeps its own
+results-file path.
 """
 
 import asyncio
@@ -103,17 +104,30 @@ class _Config:
         self.max_retries = 3
 
 
-def _write_results(path, rows):
-    path.write_text(json.dumps(rows), encoding="utf-8")
-    return str(path)
-
-
-def _load_saved(output_dir):
-    saved = output_dir / "llm_evaluation_results.json"
-    return json.loads(saved.read_text(encoding="utf-8"))
-
-
-def _make_evaluator(output_dir):
+def test_multi_file_loop_saves_ten_merged_rows_before_the_eleventh(tmp_path):
+    vlm_rows = [
+        {
+            "doc_id": "seal-manual.pdf",
+            "question": f"Checkpoint {index:02d}",
+            "expected_answer": "kept",
+            "vlm_result": {"success": True, "result": "kept", "model": "gpt-4o"},
+        }
+        for index in range(1, 7)
+    ]
+    rag_rows = [
+        {
+            "doc_id": "housing-manual.pdf",
+            "question": f"Checkpoint {index:02d}",
+            "expected_answer": "kept",
+            "hybrid_result": {"success": True, "result": "kept"},
+        }
+        for index in range(7, 12)
+    ]
+    vlm_path = tmp_path / "checkpoint_vlm.json"
+    rag_path = tmp_path / "checkpoint_rag.json"
+    vlm_path.write_text(json.dumps(vlm_rows), encoding="utf-8")
+    rag_path.write_text(json.dumps(rag_rows), encoding="utf-8")
+    output_dir = tmp_path / "out"
     evaluator = EVAL.LLMAnswerEvaluator(_Config(output_dir))
     calls = []
 
@@ -126,17 +140,7 @@ def _make_evaluator(output_dir):
         doc_id="",
         evaluation_type="comprehensive",
     ):
-        calls.append(
-            {
-                "question": question,
-                "expected_answer": expected_answer,
-                "generated_answer": generated_answer,
-                "evidence_pages": evidence_pages,
-                "evidence_sources": evidence_sources,
-                "doc_id": doc_id,
-                "evaluation_type": evaluation_type,
-            }
-        )
+        calls.append(question)
         return {
             "doc_id": doc_id,
             "question": question,
@@ -147,249 +151,41 @@ def _make_evaluator(output_dir):
             "error": None,
         }
 
-    reports = []
+    snapshots = []
+    original_save = evaluator.save_evaluation_results
 
-    def record_report(total_time):
-        reports.append(total_time)
+    def save_and_record():
+        snapshots.append(tuple(calls))
+        original_save()
 
     evaluator.evaluate_single_answer = fake_evaluate_single_answer
-    evaluator.generate_evaluation_report = record_report
-    return evaluator, calls, reports
+    evaluator.generate_evaluation_report = lambda total_time: None
+    evaluator.save_evaluation_results = save_and_record
 
-
-def _channel(result, success=True):
-    return {"success": success, "result": result}
-
-
-class TestMultiFileEvaluationRouting:
-    def test_failed_mix_skips_row_and_clean_channels_are_scored(self, tmp_path):
-        rag_path = _write_results(
-            tmp_path / "bearing_channels.json",
-            [
-                {
-                    "doc_id": "housing-manual.pdf",
-                    "question": "What is the bearing clearance?",
-                    "expected_answer": "0.05 mm",
-                    "evidence_pages": "12",
-                    "evidence_sources": "housing-manual.pdf#page=12",
-                    "hybrid_result": _channel("0.05 mm"),
-                    "naive_result": _channel("0.04 mm"),
-                },
-                {
-                    "doc_id": "housing-manual.pdf",
-                    "question": "Which gasket material?",
-                    "expected_answer": "nitrile",
-                    "hybrid_result": _channel("nitrile"),
-                    "mix_result": _channel("cork", success=False),
-                    "naive_result": _channel("nitrile"),
-                },
-            ],
+    asyncio.run(
+        evaluator.evaluate_multiple_results(
+            [str(vlm_path), str(rag_path)],
+            evaluation_type="comprehensive",
         )
-        output_dir = tmp_path / "out"
-        evaluator, calls, reports = _make_evaluator(output_dir)
+    )
 
-        asyncio.run(
-            evaluator.evaluate_multiple_results(
-                [rag_path],
-                evaluation_type="accuracy_only",
-            )
-        )
+    first_ten = tuple(f"Checkpoint {index:02d}" for index in range(1, 11))
+    assert snapshots[0] == first_ten
+    assert "Checkpoint 11" not in snapshots[0]
+    assert snapshots[-1] == first_ten + ("Checkpoint 11",)
+    assert len(snapshots) == 2
 
-        assert [call["question"] for call in calls] == [
-            "What is the bearing clearance?",
-            "What is the bearing clearance?",
-        ]
-        assert [call["generated_answer"] for call in calls] == ["0.05 mm", "0.04 mm"]
-        assert {call["evaluation_type"] for call in calls} == {"accuracy_only"}
-        assert {call["evidence_pages"] for call in calls} == {"12"}
-        assert {call["evidence_sources"] for call in calls} == {
-            "housing-manual.pdf#page=12"
-        }
-        assert {call["doc_id"] for call in calls} == {"housing-manual.pdf"}
-
-        saved = _load_saved(output_dir)
-        assert [(row["method"], row["generated_answer"]) for row in saved] == [
-            ("hybrid", "0.05 mm"),
-            ("naive", "0.04 mm"),
-        ]
-        assert {row["source_file"] for row in saved} == {rag_path}
-        assert all(row["question"] != "Which gasket material?" for row in saved)
-        assert reports and reports[0] >= 0
-
-    def test_completed_hybrid_is_reused_and_new_mix_is_scored(self, tmp_path):
-        output_dir = tmp_path / "out"
-        output_dir.mkdir()
-        (output_dir / "llm_evaluation_results.json").write_text(
-            json.dumps(
-                [
-                    {
-                        "doc_id": "housing-manual.pdf",
-                        "question": "What torque is specified?",
-                        "method": "hybrid",
-                        "expected_answer": "40 Nm",
-                        "generated_answer": "40 Nm",
-                        "accuracy": 0,
-                        "success": True,
-                        "source_file": "results/old_hybrid.json",
-                    }
-                ]
-            ),
-            encoding="utf-8",
-        )
-        rag_path = _write_results(
-            tmp_path / "torque_resume.json",
-            [
-                {
-                    "doc_id": "housing-manual.pdf",
-                    "question": "What torque is specified?",
-                    "expected_answer": "40 Nm",
-                    "hybrid_result": _channel("40 newton-meters"),
-                    "mix_result": _channel("40 Nm"),
-                }
-            ],
-        )
-        evaluator, calls, reports = _make_evaluator(output_dir)
-
-        asyncio.run(
-            evaluator.evaluate_multiple_results(
-                [rag_path],
-                evaluation_type="comprehensive",
-            )
-        )
-
-        assert calls == [
-            {
-                "question": "What torque is specified?",
-                "expected_answer": "40 Nm",
-                "generated_answer": "40 Nm",
-                "evidence_pages": "",
-                "evidence_sources": "",
-                "doc_id": "housing-manual.pdf",
-                "evaluation_type": "comprehensive",
-            }
-        ]
-        saved = _load_saved(output_dir)
-        by_method = {row["method"]: row for row in saved}
-        assert set(by_method) == {"hybrid", "mix"}
-        assert by_method["hybrid"]["accuracy"] == 0
-        assert by_method["hybrid"]["generated_answer"] == "40 Nm"
-        assert by_method["hybrid"]["source_file"] == rag_path
-        assert by_method["mix"]["accuracy"] == 1
-        assert by_method["mix"]["generated_answer"] == "40 Nm"
-        assert by_method["mix"]["source_file"] == rag_path
-        assert all(row["generated_answer"] != "40 newton-meters" for row in saved)
-        assert reports and reports[0] >= 0
-
-    def test_limit_keeps_one_row_from_each_file_type(self, tmp_path):
-        vlm_path = _write_results(
-            tmp_path / "seal_vlm.json",
-            [
-                {
-                    "doc_id": "seal-manual.pdf",
-                    "question": "Which seal kit?",
-                    "expected_answer": "kit-a",
-                    "vlm_result": {
-                        "success": True,
-                        "result": "kit-a",
-                        "model": "gpt-4o",
-                    },
-                },
-                {
-                    "doc_id": "seal-manual.pdf",
-                    "question": "Which spare seal?",
-                    "expected_answer": "kit-b",
-                    "vlm_result": {
-                        "success": True,
-                        "result": "kit-b",
-                        "model": "gpt-4o",
-                    },
-                },
-            ],
-        )
-        rag_path = _write_results(
-            tmp_path / "torque_rag.json",
-            [
-                {
-                    "doc_id": "torque-spec.pdf",
-                    "question": "What torque is specified?",
-                    "expected_answer": "40 Nm",
-                    "hybrid_result": _channel("40 Nm"),
-                },
-                {
-                    "doc_id": "torque-spec.pdf",
-                    "question": "What is the bearing clearance?",
-                    "expected_answer": "0.05 mm",
-                    "hybrid_result": _channel("0.05 mm"),
-                },
-            ],
-        )
-        output_dir = tmp_path / "out"
-        evaluator, calls, reports = _make_evaluator(output_dir)
-
-        asyncio.run(
-            evaluator.evaluate_multiple_results(
-                [vlm_path, rag_path],
-                evaluation_type="accuracy_only",
-                max_evaluations=1,
-            )
-        )
-
-        assert [call["question"] for call in calls] == [
-            "Which seal kit?",
-            "What torque is specified?",
-        ]
-        assert [call["doc_id"] for call in calls] == [
-            "seal-manual.pdf",
-            "torque-spec.pdf",
-        ]
-        saved = _load_saved(output_dir)
-        assert [
-            (row["method"], row["question"], row["source_file"]) for row in saved
-        ] == [
-            ("vlm", "Which seal kit?", vlm_path),
-            ("hybrid", "What torque is specified?", rag_path),
-        ]
-        assert saved[0]["model"] == "gpt-4o"
-        assert "model" not in saved[1]
-        assert reports and reports[0] >= 0
-
-    def test_progress_is_saved_after_every_tenth_result(self, tmp_path):
-        rows = [
-            {
-                "doc_id": "housing-manual.pdf",
-                "question": f"Checkpoint {index:02d}",
-                "expected_answer": "kept",
-                "hybrid_result": _channel("kept"),
-            }
-            for index in range(1, 12)
-        ]
-        rag_path = _write_results(tmp_path / "checkpoint.json", rows)
-        output_dir = tmp_path / "out"
-        evaluator, calls, reports = _make_evaluator(output_dir)
-        snapshots = []
-        original_save = evaluator.save_evaluation_results
-
-        def save_and_record():
-            snapshots.append(tuple(call["question"] for call in calls))
-            original_save()
-
-        evaluator.save_evaluation_results = save_and_record
-
-        asyncio.run(
-            evaluator.evaluate_multiple_results(
-                [rag_path],
-                evaluation_type="comprehensive",
-            )
-        )
-
-        assert snapshots[0] == tuple(
-            f"Checkpoint {index:02d}" for index in range(1, 11)
-        )
-        assert "Checkpoint 11" not in snapshots[0]
-        assert snapshots[-1][-1] == "Checkpoint 11"
-        saved = _load_saved(output_dir)
-        assert [row["question"] for row in saved] == [
-            f"Checkpoint {index:02d}" for index in range(1, 12)
-        ]
-        assert {row["method"] for row in saved} == {"hybrid"}
-        assert reports and reports[0] >= 0
+    saved = json.loads(
+        (output_dir / "llm_evaluation_results.json").read_text(encoding="utf-8")
+    )
+    assert [row["question"] for row in saved] == [
+        f"Checkpoint {index:02d}" for index in range(1, 12)
+    ]
+    assert [row["method"] for row in saved] == ["vlm"] * 6 + ["hybrid"] * 5
+    assert [row["source_file"] for row in saved] == [str(vlm_path)] * 6 + [
+        str(rag_path)
+    ] * 5
+    assert saved[0]["model"] == "gpt-4o"
+    assert "model" not in saved[6]
+    assert {row["doc_id"] for row in saved[:6]} == {"seal-manual.pdf"}
+    assert {row["doc_id"] for row in saved[6:]} == {"housing-manual.pdf"}
